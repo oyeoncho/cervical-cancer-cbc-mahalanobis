@@ -1,420 +1,347 @@
-# ==============================================================================
-# PUBLIC REPRODUCIBILITY ANALYSIS
-# Pretreatment CBC Mahalanobis distance and survival after definitive CCRT
-# ==============================================================================
-#
-# This script reproduces the principal statistical analyses reported in the
-# manuscript. It does not create manuscript tables, figures, HTML files, or RDS
-# model objects. Results are written as plain CSV files to results/public_analysis.
-#
-# Required input files and the folder layout are described in README.md.
-# ==============================================================================
+# Public reproducibility analysis for the revised CBC-D manuscript.
+# Run Rscript public_analysis.R with the released CSV files next to this file.
+# Requires R and the survival package.
 
-# 1. Setup ---------------------------------------------------------------------
-args <- commandArgs(trailingOnly = FALSE)
-file_arg <- grep("^--file=", args, value = TRUE)
-
-if (length(file_arg)) {
-  ROOT <- dirname(normalizePath(sub("^--file=", "", file_arg[1])))
-} else {
-  ROOT <- getwd()
+args <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+entry <- tryCatch(sys.frame(1)$ofile, error = function(e) NULL)
+if (is.null(entry) && length(args)) entry <- sub("^--file=", "", args[1L])
+analysis_root <- if (is.null(entry)) getwd() else dirname(normalizePath(entry, mustWork = TRUE))
+required <- c("analysis_dataset.csv", "selected_CBC_long.csv", "reference_mean.csv", "reference_covariance.csv")
+analysis_input <- analysis_root
+if (!all(file.exists(file.path(analysis_input, required))) &&
+    all(file.exists(file.path(analysis_root, "data", required)))) {
+  analysis_input <- file.path(analysis_root, "data")
 }
+missing <- required[!file.exists(file.path(analysis_input, required))]
+if (length(missing)) stop("Missing public input: ", paste(missing, collapse = ", "))
+analysis_output <- file.path(analysis_root, "results", "paper_analysis")
 
-if (!requireNamespace("survival", quietly = TRUE)) {
-  stop("The survival package is required.")
-}
 
-suppressPackageStartupMessages(library(survival))
+# Survival models and prediction metrics
 
-DATA_DIR <- file.path(ROOT, "data")
-OUTPUT_DIR <- file.path(ROOT, "results", "public_analysis")
-dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
-
-N_BOOTSTRAP <- 1000L
-RANDOM_SEED <- 20261106L
-REPORTED_BASELINE_CUTOFF <- 3.60157833984888  # Reported as 3.602
-CBC_FEATURES <- c("Hb", "MCV", "RDW", "ANC", "ALC", "AMC", "PLT", "MPV")
-ENDPOINTS <- c("OS", "PFS")
-TIMEPOINTS <- c("baseline", "week2", "week3", "week4")
-
-write_result <- function(x, filename) {
-  write.csv(x, file.path(OUTPUT_DIR, filename), row.names = FALSE, na = "")
-}
-
-# 2. Read and validate input data ----------------------------------------------
-patient_file <- file.path(DATA_DIR, "analysis_dataset.csv")
-cbc_file <- file.path(DATA_DIR, "selected_CBC_long.csv")
-mean_file <- file.path(DATA_DIR, "reference_mean.csv")
-covariance_file <- file.path(DATA_DIR, "reference_covariance.csv")
-
-required_files <- c(patient_file, cbc_file, mean_file, covariance_file)
-if (any(!file.exists(required_files))) {
-  stop("Missing input file(s): ", paste(required_files[!file.exists(required_files)], collapse = ", "))
-}
-
-patients <- read.csv(patient_file, check.names = FALSE)
-cbc_long <- read.csv(cbc_file, check.names = FALSE)
-reference_mean <- read.csv(mean_file, check.names = FALSE)
-reference_covariance <- read.csv(covariance_file, check.names = FALSE)
-
-required_patient_columns <- c(
-  "study_id", "age", "stage_group", "histology_group",
-  "EQD2_Apoint_Gy", "treatment_duration_days",
-  "os_months", "os_event", "pfs_months", "pfs_event",
-  paste0("baseline_", CBC_FEATURES)
-)
-
-required_cbc_columns <- c(
-  "study_id", "timepoint", "selection_rule",
-  CBC_FEATURES
-)
-
-missing_patient_columns <- setdiff(required_patient_columns, names(patients))
-missing_cbc_columns <- setdiff(required_cbc_columns, names(cbc_long))
-
-if (length(missing_patient_columns)) {
-  stop("Missing patient-level columns: ", paste(missing_patient_columns, collapse = ", "))
-}
-if (length(missing_cbc_columns)) {
-  stop("Missing longitudinal CBC columns: ", paste(missing_cbc_columns, collapse = ", "))
-}
-if (anyDuplicated(patients$study_id)) {
-  stop("study_id must be unique in analysis_dataset.csv")
-}
-if (!all(patients$os_event %in% 0:1) || !all(patients$pfs_event %in% 0:1)) {
-  stop("os_event and pfs_event must be coded as 0 or 1.")
-}
-
-if (!identical(reference_mean$feature, CBC_FEATURES)) {
-  stop("reference_mean.csv must contain the eight CBC features in the required order.")
-}
-if (!identical(reference_covariance$feature, CBC_FEATURES)) {
-  stop("reference_covariance.csv must contain the eight CBC features in the required order.")
-}
-
-reference_covariance_matrix <- as.matrix(reference_covariance[, CBC_FEATURES])
-if (min(eigen(reference_covariance_matrix, symmetric = TRUE)$values) <= 0) {
-  stop("The reference covariance matrix must be positive definite.")
-}
-
-# 3. Calculate Mahalanobis distance --------------------------------------------
-calculate_D <- function(x) {
-  sqrt(mahalanobis(
-    as.matrix(x[, CBC_FEATURES, drop = FALSE]),
-    center = reference_mean$mean,
-    cov = reference_covariance_matrix
-  ))
-}
-
-baseline_cbc <- patients[, paste0("baseline_", CBC_FEATURES), drop = FALSE]
-names(baseline_cbc) <- CBC_FEATURES
-patients$D_base <- calculate_D(baseline_cbc)
-
-if (!"baseline_NLR" %in% names(patients)) {
-  patients$baseline_NLR <- patients$baseline_ANC / patients$baseline_ALC
-}
-
-cbc_primary <- cbc_long[
-  cbc_long$selection_rule == "primary_latest" &
-    cbc_long$timepoint %in% TIMEPOINTS,
-]
-cbc_primary$D <- calculate_D(cbc_primary)
-
-for (timepoint in c("week2", "week3", "week4")) {
-  current <- cbc_primary[cbc_primary$timepoint == timepoint, c("study_id", "D")]
-  if (anyDuplicated(current$study_id)) {
-    stop("More than one primary CBC was found for ", timepoint, ".")
+fit <- function(a, terms) {
+  if ("D_late" %in% terms) {
+    a <- survSplit(Surv(time, event) ~ ., a, cut = 12, episode = "period")
+    a$D_late <- a$D_z * (a$period == 2)
+    return(coxph(reformulate(terms, "Surv(tstart, time, event)"), a, x = TRUE))
   }
-  patients[[paste0("D_", timepoint)]] <- current$D[match(patients$study_id, current$study_id)]
+  coxph(reformulate(terms, "Surv(time, event)"), a, x = TRUE)
 }
-
-# Alternative pretreatment CBC used in the prespecified sensitivity analysis:
-# the complete CBC with the lowest Hb during days -30 through 0.
-minimum_hb_cbc <- cbc_long[
-  cbc_long$selection_rule == "minimum_Hb" & cbc_long$timepoint == "baseline",
-]
-if (nrow(minimum_hb_cbc) != nrow(patients) || anyDuplicated(minimum_hb_cbc$study_id)) {
-  stop("Exactly one minimum-Hb baseline CBC is required for every patient.")
+# Cumulative/dynamic AUC and IPCW Brier score with marginal censoring KM.
+weights <- function(a, h) {
+  g <- survfit(Surv(time, 1 - event) ~ 1, a)
+  at <- findInterval(a$time, g$time, left.open = TRUE)
+  case <- a$event == 1 & a$time <= h
+  control <- a$time > h
+  w1 <- w0 <- numeric(nrow(a))
+  w1[case] <- 1 / c(1, g$surv)[at[case] + 1L]
+  w0[control] <- 1 / c(1, g$surv)[findInterval(h, g$time) + 1L]
+  list(case = w1, control = w0)
 }
-minimum_hb_cbc$D <- calculate_D(minimum_hb_cbc)
-patients$D_base_minHb <- minimum_hb_cbc$D[match(patients$study_id, minimum_hb_cbc$study_id)]
-
-# Clinical variables used in every adjusted survival model.
-patients$age10 <- (patients$age - mean(patients$age, na.rm = TRUE)) / 10
-patients$dose10 <- (patients$EQD2_Apoint_Gy - mean(patients$EQD2_Apoint_Gy, na.rm = TRUE)) / 10
-patients$duration7 <- (patients$treatment_duration_days - mean(patients$treatment_duration_days, na.rm = TRUE)) / 7
-patients$stage_high <- as.integer(patients$stage_group == "IIIC2_to_IVB")
-patients$non_sqcc <- as.integer(patients$histology_group == "non_sqcc")
-patients$D_base_z <- as.numeric(scale(patients$D_base))
-
-clinical_terms <- c("age10", "stage_high", "non_sqcc", "dose10", "duration7")
-
-make_analysis_data <- function(timepoint, endpoint) {
-  marker_name <- if (timepoint == "baseline") "D_base" else paste0("D_", timepoint)
-  endpoint_lower <- tolower(endpoint)
-
-  keep_columns <- c(
-    "study_id", marker_name, if (timepoint != "baseline") "D_base", "D_base_z", clinical_terms,
-    paste0(endpoint_lower, "_months"), paste0(endpoint_lower, "_event")
-  )
-  analysis_data <- patients[, keep_columns]
-  analysis_data$D_current <- analysis_data[[marker_name]]
-  names(analysis_data)[names(analysis_data) == paste0(endpoint_lower, "_months")] <- "time"
-  names(analysis_data)[names(analysis_data) == paste0(endpoint_lower, "_event")] <- "event"
-
-  analysis_data$D_current_z <- as.numeric(scale(analysis_data$D_current))
-  complete_columns <- c("time", "event", "D_current_z", "D_base_z", clinical_terms)
-  analysis_data <- analysis_data[complete.cases(analysis_data[, complete_columns]), ]
-  analysis_data <- analysis_data[analysis_data$time > 0, ]
-  analysis_data
+score <- function(p, w) {
+  idx <- order(p)
+  group <- cumsum(!duplicated(p[idx]))
+  grouped <- rowsum(cbind(w$case[idx], w$control[idx]), group)
+  a <- grouped[, 1]
+  b <- grouped[, 2]
+  c(AUC = sum(a * (cumsum(b) - b / 2)) / (sum(a) * sum(b)),
+    Brier = mean(w$case * (1 - p)^2 + w$control * p^2))
 }
-
-# 4. Median follow-up using reverse Kaplan-Meier -------------------------------
-reverse_km <- survfit(Surv(os_months, 1 - os_event) ~ 1, data = patients)
-reverse_km_table <- summary(reverse_km)$table
-
-cohort_summary <- data.frame(
-  N = nrow(patients),
-  deaths = sum(patients$os_event),
-  progression_or_death_events = sum(patients$pfs_event),
-  median_follow_up_months = unname(reverse_km_table["median"]),
-  follow_up_95CI_low = unname(reverse_km_table["0.95LCL"]),
-  follow_up_95CI_high = unname(reverse_km_table["0.95UCL"])
-)
-write_result(cohort_summary, "cohort_summary.csv")
-
-# 5. Change in D during treatment ---------------------------------------------
-# Each weekly value is paired with the same patient's baseline value. The three
-# p values are corrected together using the Holm method, as reported in Fig. 1.
-d_wide <- patients[, c("study_id", "D_base", "D_week2", "D_week3", "D_week4")]
-d_change_summary <- data.frame(
-  timepoint = c("Baseline", "Week 2", "Week 3", "Week 4"),
-  N = vapply(d_wide[-1], function(x) sum(is.finite(x)), integer(1)),
-  median = vapply(d_wide[-1], median, numeric(1), na.rm = TRUE),
-  Q1 = vapply(d_wide[-1], quantile, numeric(1), probs = 0.25, na.rm = TRUE),
-  Q3 = vapply(d_wide[-1], quantile, numeric(1), probs = 0.75, na.rm = TRUE)
-)
-
-d_change_tests <- do.call(rbind, lapply(c("D_week2", "D_week3", "D_week4"), function(marker) {
-  complete <- is.finite(d_wide$D_base) & is.finite(d_wide[[marker]])
-  test <- wilcox.test(
-    d_wide$D_base[complete], d_wide[[marker]][complete],
-    paired = TRUE, exact = FALSE
-  )
-  data.frame(
-    comparison = paste("Baseline vs", sub("D_week", "Week ", marker)),
-    N_pairs = sum(complete),
-    raw_p = test$p.value
-  )
-}))
-d_change_tests$Holm_adjusted_p <- p.adjust(d_change_tests$raw_p, method = "holm")
-
-write_result(d_change_summary, "D_over_time_summary.csv")
-write_result(d_change_tests, "D_over_time_paired_tests.csv")
-
-# 6. Continuous Cox models and proportional-hazards tests ---------------------
-continuous_results <- list()
-model_data <- list()
-result_index <- 0L
-
-for (timepoint in TIMEPOINTS) {
-  for (endpoint in ENDPOINTS) {
-    analysis_data <- make_analysis_data(timepoint, endpoint)
-    is_week <- timepoint != "baseline"
-    model_terms <- c("D_current_z", if (is_week) "D_base_z", clinical_terms)
-    model_formula <- as.formula(paste("Surv(time, event) ~", paste(model_terms, collapse = " + ")))
-
-    fitted_model <- coxph(model_formula, data = analysis_data, ties = "efron", x = TRUE)
-    model_summary <- summary(fitted_model)
-    confidence_interval <- exp(confint(fitted_model)["D_current_z", ])
-    ph_test <- cox.zph(fitted_model, transform = function(time) log(time), terms = FALSE)
-
-    result_index <- result_index + 1L
-    continuous_results[[result_index]] <- data.frame(
-      marker = if (timepoint == "baseline") "Baseline D" else paste("Week", sub("week", "", timepoint), "D"),
-      endpoint = endpoint,
-      N = fitted_model$n,
-      events = fitted_model$nevent,
-      D_units_per_SD = sd(analysis_data$D_current),
-      adjusted_HR_per_SD = exp(coef(fitted_model)["D_current_z"]),
-      CI_low = confidence_interval[1],
-      CI_high = confidence_interval[2],
-      Wald_p = model_summary$coefficients["D_current_z", "Pr(>|z|)"],
-      PH_p = ph_test$table["D_current_z", "p"]
-    )
-
-    model_data[[paste(timepoint, endpoint, sep = "_")]] <- list(
-      data = analysis_data,
-      full_model = fitted_model
-    )
+predict_risk <- function(f, a, horizons) {
+  if ("D_late" %in% names(coef(f))) {
+    bh <- basehaz(f, centered = FALSE)
+    early <- c(0, bh$hazard)[findInterval(pmin(horizons, 12), bh$time) + 1L]
+    total <- c(0, bh$hazard)[findInterval(horizons, bh$time) + 1L]
+    a$D_late <- 0
+    relative_risk <- predict(f, newdata = a, type = "risk", reference = "zero")
+    late_risk <- relative_risk * exp(a$D_z * coef(f)[["D_late"]])
+    return(-expm1(-outer(relative_risk, early) - outer(late_risk, total - early)))
   }
+  bh <- basehaz(f)
+  hazard <- c(0, bh$hazard)[findInterval(horizons, bh$time) + 1L]
+  -expm1(-outer(predict(f, newdata = a, type = "risk", reference = "sample"), hazard))
 }
 
-continuous_results <- do.call(rbind, continuous_results)
-write_result(continuous_results, "continuous_cox_models.csv")
-
-# 7. Time-varying effect of baseline D -----------------------------------------
-# The interaction uses log(t/12), so the main D coefficient is the HR at 12 months.
-time_varying_results <- list()
-time_varying_index <- 0L
-
-for (endpoint in ENDPOINTS) {
-  stored_model <- model_data[[paste("baseline", endpoint, sep = "_")]]
-  analysis_data <- stored_model$data
-
-  # Any clinical term with evidence of non-proportional hazards is also allowed
-  # to vary over time, preventing its violation from being attributed to D.
-  static_terms <- c("D_current_z", clinical_terms)
-  ph_test <- cox.zph(stored_model$full_model, transform = function(time) log(time), terms = FALSE)
-  flagged_terms <- rownames(ph_test$table)[
-    rownames(ph_test$table) != "GLOBAL" & ph_test$table[, "p"] < 0.05
-  ]
-  interaction_terms <- unique(c("D_current_z", intersect(flagged_terms, clinical_terms)))
-  model_terms <- c(static_terms, paste0("tt(", interaction_terms, ")"))
-  model_formula <- as.formula(paste("Surv(time, event) ~", paste(model_terms, collapse = " + ")))
-
-  fitted_model <- coxph(
-    model_formula,
-    data = analysis_data,
-    ties = "efron",
-    tt = function(x, time, ...) x * log(time / 12)
-  )
-
-  coefficients <- coef(fitted_model)[c("D_current_z", "tt(D_current_z)")]
-  covariance <- vcov(fitted_model)[c("D_current_z", "tt(D_current_z)"), c("D_current_z", "tt(D_current_z)")]
-  joint_chisq <- drop(t(coefficients) %*% solve(covariance, coefficients))
-
-  time_varying_index <- time_varying_index + 1L
-  time_varying_results[[time_varying_index]] <- data.frame(
-    endpoint = endpoint,
-    N = fitted_model$n,
-    events = fitted_model$nevent,
-    HR_at_12_months = exp(coefficients[1]),
-    time_interaction_p = summary(fitted_model)$coefficients["tt(D_current_z)", "Pr(>|z|)"],
-    joint_time_varying_p = pchisq(joint_chisq, df = 2, lower.tail = FALSE)
-  )
+# D is scaled by the primary cohort SD. Time is measured in months.
+time_specific_D <- function(a, covariates, endpoint) {
+  f <- coxph(reformulate(c(covariates, "D_z", "tt(D_z)"), "Surv(time, event)"), a,
+             tt = function(x, t, ...) x * log(t / 12))
+  marker <- c("D_z", "tt(D_z)")
+  b <- coef(f)[marker]
+  covariance <- vcov(f)[marker, marker]
+  months <- c(6, 12, 24, 36)
+  contrast <- cbind(1, log(months / 12))
+  log_hr <- drop(contrast %*% b)
+  se <- sqrt(rowSums((contrast %*% covariance) * contrast))
+  data.frame(endpoint, months, HR = exp(log_hr), lower = exp(log_hr - 1.96 * se),
+             upper = exp(log_hr + 1.96 * se), interaction_p = summary(f)$coef["tt(D_z)", 5])
 }
 
-write_result(do.call(rbind, time_varying_results), "baseline_D_time_varying_models.csv")
 
-# Minimum-Hb baseline sensitivity analysis (Supplementary Table S5).
-# HRs use the primary baseline D SD (2.085 in these data), allowing direct
-# comparison with the primary baseline analysis.
-minimum_hb_results <- list()
-primary_D_SD <- sd(patients$D_base)
+# Primary analyses and internal validation
 
-for (endpoint in ENDPOINTS) {
-  endpoint_lower <- tolower(endpoint)
-  analysis_data <- patients[, c(
-    "D_base_minHb", clinical_terms,
-    paste0(endpoint_lower, "_months"), paste0(endpoint_lower, "_event")
-  )]
-  names(analysis_data)[names(analysis_data) == paste0(endpoint_lower, "_months")] <- "time"
-  names(analysis_data)[names(analysis_data) == paste0(endpoint_lower, "_event")] <- "event"
-  analysis_data$D_current_z <-
-    (analysis_data$D_base_minHb - mean(analysis_data$D_base_minHb)) / primary_D_SD
-  analysis_data <- analysis_data[complete.cases(analysis_data), ]
-  analysis_data <- analysis_data[analysis_data$time > 0, ]
+# Reanalysis of the cervical cancer CBC-D manuscript. Run from the project root.
+library(survival)
+if (!exists("analysis_root", inherits = FALSE)) analysis_root <- getwd()
+if (!exists("analysis_output", inherits = FALSE)) analysis_output <- file.path(analysis_root, "results", "reviewer_reanalysis")
+out <- analysis_output
+if (!exists("analysis_input", inherits = FALSE)) analysis_input <- file.path(analysis_root, "data")
+data_path <- function(name) file.path(analysis_input, name)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+save_table <- function(x, name) write.csv(x, file.path(out, paste0(name, ".csv")), row.names = FALSE)
+d <- read.csv(data_path("analysis_dataset.csv"))
+mu <- read.csv(data_path("reference_mean.csv"))
+cv <- read.csv(data_path("reference_covariance.csv"))
+features <- mu$feature
+cbc <- d[paste0("baseline_", features)]
+names(cbc) <- features
+distance <- function(keep, center = mu$mean, covariance = as.matrix(cv[features])) {
+  j <- match(keep, features)
+  sqrt(mahalanobis(cbc[keep], center[j], covariance[j, j, drop = FALSE]))
+}
+D <- distance(features)
+if (!is.null(d$D_base)) stopifnot(max(abs(D - d$D_base)) < 1e-6)
+d$D_base <- D
+d$baseline_NLR <- d$baseline_ANC / d$baseline_ALC
+stopifnot(all(is.finite(d$baseline_NLR) & d$baseline_NLR > 0))
+draws <- read.csv(data_path("selected_CBC_long.csv"))
+draws$D_CBC <- sqrt(mahalanobis(draws[features], mu$mean, as.matrix(cv[features])))
+min_hb <- subset(draws, timepoint == "baseline" & selection_rule == "minimum_Hb")
+stopifnot(nrow(min_hb) == nrow(d), !anyDuplicated(min_hb$study_id))
+min_hb <- min_hb[match(d$study_id, min_hb$study_id), ]
+stopifnot(!anyNA(min_hb$study_id))
+d$D_base_minHb <- min_hb$D_CBC
+d$minHb_Hb <- min_hb$Hb
+d$minHb_NLR <- min_hb$ANC / min_hb$ALC
+d$D_z <- as.numeric(scale(D))
+d$log_NLR <- log(d$baseline_NLR)
+clinical <- c("age", "stage_group", "histology_group")
+conventional <- c(clinical, "baseline_Hb", "log_NLR")
+specs <- list(clinical = clinical, Hb_NLR = conventional, D = c(clinical, "D_z"),
+              Hb_NLR_D = c(conventional, "D_z"),
+              Hb_NLR_D_time_split = c(conventional, "D_z", "D_late"),
+              all_CBC_separately = c(clinical, paste0("baseline_", features)))
+lr <- function(small, large) {
+  a <- logLik(small)
+  b <- logLik(large)
+  pchisq(2 * (b - a), attr(b, "df") - attr(a, "df"), lower.tail = FALSE)
+}
+effect <- function(f, term) {
+  z <- summary(f)$coef[term, ]
+  setNames(unname(c(exp(z[1]), exp(z[1] - 1.96*z[3]), exp(z[1] + 1.96*z[3]), z[5])), c("HR", "lower", "upper", "p"))
+}
 
-  model_formula <- as.formula(
-    paste("Surv(time, event) ~", paste(c("D_current_z", clinical_terms), collapse = " + "))
-  )
-  static_model <- coxph(
-    model_formula, data = analysis_data, ties = "efron", x = TRUE, y = TRUE, model = TRUE
-  )
-  static_summary <- summary(static_model)
-  static_CI <- exp(confint(static_model)["D_current_z", ])
-  ph_test <- cox.zph(static_model, transform = function(time) log(time), terms = FALSE)
-
-  set.seed(RANDOM_SEED + 50L + match(endpoint, ENDPOINTS))
-  bootstrap_beta <- rep(NA_real_, N_BOOTSTRAP)
-  for (bootstrap_index in seq_len(N_BOOTSTRAP)) {
-    sampled_rows <- sample.int(nrow(analysis_data), nrow(analysis_data), replace = TRUE)
-    bootstrap_model <- tryCatch(
-      suppressWarnings(coxph(model_formula, data = analysis_data[sampled_rows, ], ties = "efron")),
-      error = function(e) NULL
-    )
-    if (!is.null(bootstrap_model) && all(is.finite(coef(bootstrap_model)))) {
-      bootstrap_beta[bootstrap_index] <- coef(bootstrap_model)["D_current_z"]
+horizons <- c(12, 24, 36)
+B <- as.integer(Sys.getenv("CBC_REVIEW_BOOTSTRAPS", "1000"))
+set.seed(20261208)
+results <- comparisons <- effects <- time_hr <- calibration <- sensitivities <- weekly <- diagnostics <- delivered_time_hr <- list()
+stopifnot(length(B) == 1L, !is.na(B), B > 1L)
+for (endpoint in c("OS", "PFS")) {
+  a <- transform(d, time = d[[paste0(tolower(endpoint), "_months")]],
+                      event = d[[paste0(tolower(endpoint), "_event")]])
+  stopifnot(all(a$time > 0), all(complete.cases(a[c("time", "event", setdiff(unlist(specs), "D_late"))])))
+  w <- lapply(horizons, function(h) weights(a, h))
+  observed <- array(NA_real_, c(2, length(horizons), length(specs)))
+  bias <- array(NA_real_, c(dim(observed), B))
+  apparent_delta <- array(NA_real_, c(2, length(horizons), 3, B))
+  oob_sum <- array(0, c(nrow(a), length(horizons), length(specs)))
+  oob_n <- integer(nrow(a))
+  fits <- lapply(specs, function(terms) fit(a, terms))
+  for (j in seq_along(fits)) {
+    p <- predict_risk(fits[[j]], a, horizons)
+    for (k in seq_along(horizons)) observed[, k, j] <- score(p[, k], w[[k]])
+  }
+  rejected <- 0L
+  for (b in seq_len(B)) {
+    repeat {
+      idx <- sample.int(nrow(a), replace = TRUE)
+      train <- a[idx, ]
+      warned <- FALSE
+      bootstrap_fits <- withCallingHandlers(
+        lapply(specs, function(terms) fit(train, terms)),
+        warning = function(w) {
+          if (grepl("coefficient may be infinite|did not converge|ran out of iterations",
+                    conditionMessage(w), ignore.case = TRUE)) {
+            warned <<- TRUE
+            invokeRestart("muffleWarning")
+          }
+        }
+      )
+      valid <- vapply(bootstrap_fits, function(f) all(is.finite(coef(f))), logical(1))
+      if (!warned && all(valid)) break
+      rejected <- rejected + 1L
+      if (rejected > max(10L, ceiling(B * .05))) stop("Too many unstable bootstrap fits for ", endpoint)
+    }
+    oob <- setdiff(seq_len(nrow(a)), idx)
+    wt <- lapply(horizons, function(h) weights(train, h))
+    apparent <- observed
+    for (j in seq_along(specs)) {
+      f <- bootstrap_fits[[j]]
+      p <- predict_risk(f, a, horizons)
+      for (k in seq_along(horizons)) {
+        apparent[, k, j] <- score(p[idx, k], wt[[k]])
+        bias[, k, j, b] <- apparent[, k, j] - score(p[, k], w[[k]])
+      }
+      oob_sum[oob, , j] <- oob_sum[oob, , j] + p[oob, ]
+    }
+    oob_n[oob] <- oob_n[oob] + 1L
+    apparent_delta[, , , b] <- sweep(apparent[, , 4:6], 1:2, apparent[, , 2])
+  }
+  stopifnot(all(is.finite(bias)), all(oob_n > 0))
+  diagnostics[[endpoint]] <- data.frame(endpoint, successful_draws = B, rejected_draws = rejected)
+  corrected <- observed - apply(bias, 1:3, mean)
+  for (j in seq_along(specs)) {
+    for (k in seq_along(horizons)) {
+      h <- horizons[k]
+      results[[length(results) + 1L]] <- data.frame(endpoint, model = names(specs)[j],
+        months = h, cases = sum(w[[k]]$case > 0), controls = sum(w[[k]]$control > 0),
+        metric = c("AUC", "Brier"), apparent = observed[, k, j], corrected = corrected[, k, j])
+      p <- oob_sum[, k, j] / oob_n
+      group <- ceiling(5 * rank(p, ties.method = "first") / length(p))
+      for (g in 1:5) {
+        at <- group == g
+        km <- survfit(Surv(time, event) ~ 1, a[at, ])
+        calibration[[length(calibration) + 1L]] <- data.frame(endpoint,
+          model = names(specs)[j], months = h, quintile = g, N = sum(at),
+          mean_oob_risk = mean(p[at]), observed_KM_risk = 1 - summary(km, times = h, extend = TRUE)$surv)
+      }
     }
   }
-  if (mean(is.finite(bootstrap_beta)) < 0.95) {
-    stop("More than 5% of minimum-Hb Cox bootstrap samples failed for ", endpoint, ".")
+  for (j in 4:6) for (k in seq_along(horizons)) {
+    # Center the paired apparent-bootstrap interval on the optimism-corrected
+    # estimate. This is an approximate interval, not a nested bootstrap.
+    delta <- corrected[, k, j] - corrected[, k, 2]
+    q <- t(apply(apparent_delta[, k, j - 3L, ], 1, quantile, c(.025, .975)))
+    shift <- delta - (observed[, k, j] - observed[, k, 2])
+    comparisons[[length(comparisons) + 1L]] <- data.frame(endpoint, model = names(specs)[j], months = horizons[k],
+      metric = c("AUC", "Brier"), delta, approx_lower = q[, 1] + shift, approx_upper = q[, 2] + shift)
   }
-  bootstrap_CI <- exp(quantile(bootstrap_beta, c(0.025, 0.975), na.rm = TRUE))
-
-  flagged_terms <- rownames(ph_test$table)[
-    rownames(ph_test$table) != "GLOBAL" & ph_test$table[, "p"] < 0.05
-  ]
-  interaction_terms <- unique(c("D_current_z", intersect(flagged_terms, clinical_terms)))
-  time_varying_formula <- as.formula(paste(
-    "Surv(time, event) ~",
-    paste(c("D_current_z", clinical_terms, paste0("tt(", interaction_terms, ")")), collapse = " + ")
-  ))
-  time_varying_model <- coxph(
-    time_varying_formula,
-    data = analysis_data,
-    ties = "efron",
-    tt = function(x, time, ...) x * log(time / 12),
-    control = coxph.control(iter.max = 100)
+  full <- fits[[4]]
+  effects[[endpoint]] <- data.frame(endpoint, N = full$n, events = full$nevent,
+    logLik_clinical = as.numeric(logLik(fits[[1]])), logLik_Hb_NLR = as.numeric(logLik(fits[[2]])),
+    logLik_D = as.numeric(logLik(fits[[3]])), logLik_Hb_NLR_D = as.numeric(logLik(full)),
+    add_D_to_Hb_NLR_LR_p = lr(fits[[2]], full), t(effect(full, "D_z")),
+    add_time_split_D_to_Hb_NLR_LR_p = lr(fits[[2]], fits[[5]]),
+    D_PH_p = cox.zph(full, transform = "log")$table["D_z", "p"],
+    D_nonlinear_LR_p = lr(full, fit(a, c(conventional, "splines::ns(D_z, df = 3)"))))
+  # Pointwise D HRs under the same log-time specification in Figure 2 and Table S10.
+  time_hr[[endpoint]] <- time_specific_D(a, conventional, endpoint)
+  delivered_time_hr[[endpoint]] <- time_specific_D(
+    a, c(conventional, "EQD2_Apoint_Gy", "treatment_duration_days"), endpoint
   )
-  joint_names <- c("D_current_z", "tt(D_current_z)")
-  joint_beta <- coef(time_varying_model)[joint_names]
-  joint_covariance <- vcov(time_varying_model)[joint_names, joint_names, drop = FALSE]
-  joint_chisq <- drop(t(joint_beta) %*% solve(joint_covariance, joint_beta))
+  alt_specs <- list(all_CBC_separately = paste0("baseline_", features),
+                    exclude_MPV_RDW = setdiff(features, c("MPV", "RDW")))
+  for (feature in features) alt_specs[[paste0("exclude_", feature)]] <- setdiff(features, feature)
+  for (name in names(alt_specs)) {
+    if (name == "all_CBC_separately") {
+      f <- fit(a, c(clinical, alt_specs[[name]]))
+      e <- rep(NA_real_, 4)
+      names(e) <- c("HR", "lower", "upper", "p")
+    } else {
+      a$alternate_D <- as.numeric(scale(distance(alt_specs[[name]])))
+      f <- fit(a, c(conventional, "alternate_D"))
+      e <- effect(f, "alternate_D")
+    }
+    sensitivities[[length(sensitivities) + 1L]] <- data.frame(endpoint, analysis = name,
+      N = f$n, events = f$nevent, t(e), D_PH_p = NA_real_, AIC = AIC(f), AUC36_apparent = score(predict_risk(f, a, 36)[, 1], w[[3]])[1])
+  }
+  for (scenario in c("clinical_plus_D", "completion", "start_same_495", "completion_with_delivered_RT", "minimum_Hb_clinical", "minimum_Hb")) {
+    q <- a
+    terms <- specs[[4]]
+    if (scenario %in% c("clinical_plus_D", "minimum_Hb_clinical")) terms <- specs[[3]]
+    if (scenario == "start_same_495") q$time <- q$time + q$treatment_duration_days / 30.4375
+    if (scenario == "completion_with_delivered_RT") terms <- c(terms, "EQD2_Apoint_Gy", "treatment_duration_days")
+    if (scenario %in% c("minimum_Hb_clinical", "minimum_Hb")) {
+      q$D_z <- (q$D_base_minHb - mean(D)) / sd(D)
+      q$baseline_Hb <- q$minHb_Hb
+      q$log_NLR <- log(q$minHb_NLR)
+    }
+    f <- fit(q, terms)
+    sensitivities[[length(sensitivities) + 1L]] <- data.frame(endpoint, analysis = scenario,
+      N = f$n, events = f$nevent, t(effect(f, "D_z")),
+      D_PH_p = cox.zph(f, transform = "log")$table["D_z", "p"], AIC = AIC(f),
+      AUC36_apparent = score(predict_risk(f, q, 36)[, 1], weights(q, 36))[1])
+  }
+  for (week in paste0("week", 2:4)) {
+    draw <- subset(draws, timepoint == week & selection_rule == "primary_latest")
+    q <- a[match(draw$study_id, a$study_id), ]
+    q$week_D <- as.numeric(scale(draw$D_CBC))
+    f <- fit(q, c(specs[[4]], "week_D"))
+    weekly[[length(weekly) + 1L]] <- data.frame(endpoint, week, N = f$n, events = f$nevent,
+      draw_day_min = if (is.null(draw$exact_day_from_start)) NA_real_ else min(draw$exact_day_from_start),
+      draw_day_max = if (is.null(draw$exact_day_from_start)) NA_real_ else max(draw$exact_day_from_start),
+      extra_LR_p = lr(fit(q, specs[[4]]), f), t(effect(f, "week_D")))
+  }
+  message(endpoint, " complete")
+}
+for (name in c("results", "comparisons", "effects", "time_hr", "calibration", "sensitivities", "weekly", "diagnostics")) {
+  save_table(do.call(rbind, get(name)), name)
+}
+save_table(data.frame(feature = features, reference_mean = mu$mean, reference_SD = sqrt(diag(as.matrix(cv[features]))),
+  cohort_mean = colMeans(cbc), cohort_SD = vapply(cbc, sd, numeric(1)),
+  cohort_median = vapply(cbc, median, numeric(1))), "reference_comparison")
 
-  minimum_hb_results[[endpoint]] <- data.frame(
-    endpoint = endpoint,
-    N = static_model$n,
-    events = static_model$nevent,
-    HR_scale_primary_D_SD = primary_D_SD,
-    adjusted_HR = exp(coef(static_model)["D_current_z"]),
-    CI_low = static_CI[1],
-    CI_high = static_CI[2],
-    Wald_p = static_summary$coefficients["D_current_z", "Pr(>|z|)"],
-    bootstrap_CI_low = bootstrap_CI[1],
-    bootstrap_CI_high = bootstrap_CI[2],
-    PH_p = ph_test$table["D_current_z", "p"],
-    time_interaction_p = summary(time_varying_model)$coefficients[
-      "tt(D_current_z)", "Pr(>|z|)"
-    ],
-    joint_time_varying_p = pchisq(joint_chisq, df = 2, lower.tail = FALSE)
-  )
+save_table(do.call(rbind, delivered_time_hr), "time_hr_adjusted_EQD2_and_duration")
+association_rows <- do.call(rbind, sensitivities)
+save_table(association_rows[association_rows$analysis %in% c("clinical_plus_D", "completion"),
+  c("endpoint", "analysis", "N", "events", "HR", "lower", "upper", "p", "D_PH_p")],
+  "table2_baseline_D")
+
+
+# Alternative NHANES reference groups
+
+# Reproduce the alternative-reference estimates in Table S8 from aggregate NHANES moments.
+reference_files <- c("NHANES_reference_group_means.csv", "NHANES_reference_group_covariances.csv")
+available <- file.exists(vapply(reference_files, data_path, character(1)))
+if (any(available) && !all(available)) stop("Both NHANES reference-group CSVs are needed.")
+if (all(available)) {
+  reference_means <- read.csv(data_path(reference_files[1]))
+  reference_cov <- read.csv(data_path(reference_files[2]), check.names = FALSE)
+  keys <- c("reference", "age_band", "N", "feature")
+  stopifnot(identical(reference_means[keys], reference_cov[keys]))
+
+  distance_from_group <- function(cbc, ref, band) {
+    j <- which(reference_means$reference == ref & reference_means$age_band == band)
+    j <- j[match(features, reference_means$feature[j])]
+    stopifnot(!anyNA(j))
+    sqrt(mahalanobis(cbc, reference_means$mean[j], as.matrix(reference_cov[j, features])))
+  }
+  ref_groups <- unique(reference_means$reference)
+  models <- list()
+  for (ref in ref_groups) {
+    ref_n <- sum(unique(reference_means[reference_means$reference == ref, c("age_band", "N")])$N)
+    age_bands <- if (ref == "age_matched_healthy") {
+      as.character(cut(d$age, c(20, 40, 60, Inf), right = FALSE, labels = c("20-39", "40-59", "60+")))
+    } else {
+      rep(unique(reference_means$age_band[reference_means$reference == ref]), nrow(d))
+    }
+    stopifnot(length(age_bands) == nrow(d), !anyNA(age_bands))
+    ref_D <- numeric(nrow(d))
+    for (band in unique(age_bands)) {
+      use <- age_bands == band
+      ref_D[use] <- distance_from_group(cbc[use, , drop = FALSE], ref, band)
+    }
+    for (endpoint in c("OS", "PFS")) {
+      a <- transform(d, D_z = as.numeric(scale(ref_D)),
+                     time = d[[paste0(tolower(endpoint), "_months")]],
+                     event = d[[paste0(tolower(endpoint), "_event")]])
+      m <- fit(a, c(conventional, "D_z"))
+      ci <- exp(confint(m)["D_z", ])
+      models[[length(models) + 1L]] <- data.frame(endpoint, reference = ref, ref_n,
+        rho_with_original = cor(ref_D, d$D_base, method = "spearman"),
+        HR = exp(coef(m)[["D_z"]]), lower = ci[1], upper = ci[2], p = summary(m)$coef["D_z", 5])
+    }
+  }
+  save_table(do.call(rbind, models), "alternative_references")
+} else {
+  message("Alternative NHANES references skipped because their two aggregate CSVs are absent.")
 }
 
-write_result(do.call(rbind, minimum_hb_results), "minimum_Hb_sensitivity_models.csv")
 
-# 8. Added value of week-specific D beyond baseline D -------------------------
-added_value_results <- list()
-added_value_index <- 0L
+# Descriptive analyses
 
-for (timepoint in c("week2", "week3", "week4")) {
-  for (endpoint in ENDPOINTS) {
-    stored <- model_data[[paste(timepoint, endpoint, sep = "_")]]
-    analysis_data <- stored$data
-    full_model <- stored$full_model
-
-    reduced_formula <- as.formula(
-      paste("Surv(time, event) ~", paste(c("D_base_z", clinical_terms), collapse = " + "))
-    )
-    reduced_model <- coxph(reduced_formula, data = analysis_data, ties = "efron")
-    likelihood_ratio <- 2 * (full_model$loglik[2] - reduced_model$loglik[2])
-
-    added_value_index <- added_value_index + 1L
-    added_value_results[[added_value_index]] <- data.frame(
-      marker = paste("Week", sub("week", "", timepoint), "D"),
-      endpoint = endpoint,
-      N = full_model$n,
-      events = full_model$nevent,
-      correlation_with_baseline_D = cor(analysis_data$D_current, analysis_data$D_base),
-      added_value_LR_p = pchisq(max(0, likelihood_ratio), df = 1, lower.tail = FALSE)
-    )
-  }
-}
-
-write_result(do.call(rbind, added_value_results), "weekly_D_added_value.csv")
-
-# 9. Time-dependent cumulative/dynamic ROC analysis ---------------------------
+roc_bootstraps <- B
+roc_seed <- 20261106L
 censoring_survival <- function(time, event) {
   fit <- survfit(Surv(time, 1 - event) ~ 1)
   function(at, left_limit = FALSE) {
@@ -480,9 +407,9 @@ weighted_roc <- function(marker, weights) {
 
 bootstrap_roc <- function(time, event, marker, horizon, seed) {
   set.seed(seed)
-  auc <- cutoff <- rep(NA_real_, N_BOOTSTRAP)
+  auc <- cutoff <- rep(NA_real_, roc_bootstraps)
 
-  for (bootstrap_index in seq_len(N_BOOTSTRAP)) {
+  for (bootstrap_index in seq_len(roc_bootstraps)) {
     sample_index <- sample.int(length(time), length(time), replace = TRUE)
     estimate <- tryCatch({
       weights <- roc_weights(time[sample_index], event[sample_index], horizon)
@@ -506,13 +433,13 @@ auc_horizon_results <- list()
 auc_bootstrap_36 <- NULL
 
 for (horizon in c(12, 24, 36, 48, 60)) {
-  weights <- roc_weights(patients$os_months, patients$os_event, horizon)
-  estimate <- weighted_roc(patients$D_base, weights)
-  # The 36-month bootstrap is the primary analysis and uses RANDOM_SEED.
+  horizon_weights <- roc_weights(d$os_months, d$os_event, horizon)
+  estimate <- weighted_roc(d$D_base, horizon_weights)
+  # The 36-month bootstrap is the primary analysis and uses roc_seed.
   # Other horizons use the same seeds as the manuscript analysis.
-  bootstrap_seed <- if (horizon == 36) RANDOM_SEED else RANDOM_SEED + 500L + horizon
+  bootstrap_seed <- if (horizon == 36) roc_seed else roc_seed + 500L + horizon
   bootstrap <- bootstrap_roc(
-    patients$os_months, patients$os_event, patients$D_base,
+    d$os_months, d$os_event, d$D_base,
     horizon, bootstrap_seed
   )
 
@@ -522,189 +449,196 @@ for (horizon in c(12, 24, 36, 48, 60)) {
 
   auc_horizon_results[[as.character(horizon)]] <- data.frame(
     OS_horizon_months = horizon,
-    N = nrow(patients),
-    deaths_by_horizon = weights$cases,
-    surviving_beyond_horizon = weights$controls,
-    censored_before_horizon = weights$censored,
+    N = nrow(d),
+    deaths_by_horizon = horizon_weights$cases,
+    surviving_beyond_horizon = horizon_weights$controls,
+    censored_before_horizon = horizon_weights$censored,
     AUC = estimate$AUC,
     CI_low = quantile(bootstrap$AUC, 0.025, na.rm = TRUE),
     CI_high = quantile(bootstrap$AUC, 0.975, na.rm = TRUE)
   )
 }
 
-write_result(do.call(rbind, auc_horizon_results), "baseline_D_time_dependent_OS_AUC.csv")
+save_table(do.call(rbind, auc_horizon_results), "baseline_D_time_dependent_OS_AUC")
 
-# Baseline and week-specific D at the prespecified 36-month horizon.
-roc_datasets <- list(
-  Baseline_D = data.frame(
-    study_id = patients$study_id,
-    time = patients$os_months,
-    event = patients$os_event,
-    marker = patients$D_base
-  )
+save_table(data.frame(
+  reference_horizon = 36, successful_draws = sum(is.finite(auc_bootstrap_36$cutoff)),
+  selected_cutoff = weighted_roc(d$D_base, roc_weights(d$os_months, d$os_event, 36))$cutoff,
+  median_cutoff = median(auc_bootstrap_36$cutoff, na.rm = TRUE),
+  lower = unname(quantile(auc_bootstrap_36$cutoff, .025, na.rm = TRUE)),
+  upper = unname(quantile(auc_bootstrap_36$cutoff, .975, na.rm = TRUE))
+), "cutoff_bootstrap")
+
+paired <- do.call(rbind, lapply(paste0("week", 2:4), function(week) {
+  obs <- subset(draws, timepoint == week & selection_rule == "primary_latest")
+  stopifnot(!anyDuplicated(obs$study_id), all(obs$study_id %in% d$study_id))
+  baseline <- d$D_base[match(obs$study_id, d$study_id)]
+  data.frame(week, n = nrow(obs), baseline_median = median(baseline), week_median = median(obs$D_CBC),
+    p = wilcox.test(obs$D_CBC, baseline, paired = TRUE, exact = FALSE)$p.value)
+}))
+paired$holm_p <- p.adjust(paired$p, "holm")
+save_table(paired, "paired_baseline_week_CBC")
+
+
+# Exploratory cutoff comparisons
+
+# Separate the effects of categorizing D and categorizing the comparator markers.
+library(survival)
+if (!exists("analysis_root", inherits = FALSE)) analysis_root <- getwd()
+if (!exists("analysis_output", inherits = FALSE)) analysis_output <- file.path(analysis_root, "results", "reviewer_reanalysis")
+dir.create(analysis_output, recursive = TRUE, showWarnings = FALSE)
+if (!exists("analysis_input", inherits = FALSE)) analysis_input <- file.path(analysis_root, "data")
+data_path <- function(name) file.path(analysis_input, name)
+d <- read.csv(data_path("analysis_dataset.csv"))
+mu <- read.csv(data_path("reference_mean.csv"))
+cv <- read.csv(data_path("reference_covariance.csv"))
+features <- mu$feature
+d$D_base <- sqrt(mahalanobis(d[paste0("baseline_", features)], mu$mean, as.matrix(cv[features])))
+d$baseline_NLR <- d$baseline_ANC / d$baseline_ALC
+d$D_z <- as.numeric(scale(d$D_base))
+d$high_D <- as.integer(d$D_base > 3.60157833984888)
+d$low_Hb <- as.integer(d$baseline_Hb < 11)
+d$high_NLR <- as.integer(d$baseline_NLR >= 3)
+d$log_NLR <- log(d$baseline_NLR)
+
+clinical <- c("age", "stage_group", "histology_group")
+adjustment <- list(
+  manuscript = c(clinical, "EQD2_Apoint_Gy", "treatment_duration_days"),
+  pretreatment = clinical
 )
-
-for (timepoint in c("week2", "week3", "week4")) {
-  current <- make_analysis_data(timepoint, "OS")
-  roc_datasets[[paste0("Week_", sub("week", "", timepoint), "_D")]] <- data.frame(
-    study_id = current$study_id,
-    time = current$time,
-    event = current$event,
-    marker = current$D_current
-  )
-}
-
-roc_36_results <- list()
-for (marker_name in names(roc_datasets)) {
-  current <- roc_datasets[[marker_name]]
-  weights <- roc_weights(current$time, current$event, 36)
-  estimate <- weighted_roc(current$marker, weights)
-  roc_36_results[[marker_name]] <- data.frame(
-    marker = marker_name,
-    N = nrow(current),
-    deaths_by_36_months = weights$cases,
-    controls_beyond_36_months = weights$controls,
-    AUC = estimate$AUC,
-    Youden_cutoff = estimate$cutoff,
-    sensitivity = estimate$sensitivity,
-    specificity = estimate$specificity
-  )
-}
-roc_36_results <- do.call(rbind, roc_36_results)
-write_result(roc_36_results, "ROC_36month_OS_markers.csv")
-
-# Paired patient-level bootstrap comparison of the four AUCs.
-set.seed(RANDOM_SEED + 100L)
-paired_auc <- matrix(
-  NA_real_, nrow = N_BOOTSTRAP, ncol = length(roc_datasets),
-  dimnames = list(NULL, names(roc_datasets))
-)
-
-for (bootstrap_index in seq_len(N_BOOTSTRAP)) {
-  sampled_ids <- sample(patients$study_id, nrow(patients), replace = TRUE)
-
-  for (marker_name in names(roc_datasets)) {
-    current <- roc_datasets[[marker_name]]
-    sample_index <- match(sampled_ids, current$study_id, nomatch = 0L)
-    sample_index <- sample_index[sample_index > 0L]
-
-    estimate <- tryCatch({
-      sampled_data <- current[sample_index, ]
-      weights <- roc_weights(sampled_data$time, sampled_data$event, 36)
-      weighted_roc(sampled_data$marker, weights)
-    }, error = function(e) NULL)
-
-    if (!is.null(estimate)) {
-      paired_auc[bootstrap_index, marker_name] <- estimate$AUC
+comparators <- list(cutoffs = c("low_Hb", "high_NLR"), continuous = c("baseline_Hb", "log_NLR"))
+rows <- list()
+for (endpoint in c("OS", "PFS")) {
+  d$time <- d[[paste0(tolower(endpoint), "_months")]]
+  d$event <- d[[paste0(tolower(endpoint), "_event")]]
+  for (scope in names(adjustment)) for (form in names(comparators)) {
+    terms <- c(adjustment[[scope]], comparators[[form]])
+    for (marker in c("high_D", "D_z")) {
+      f <- coxph(reformulate(c(terms, marker), "Surv(time, event)"), d)
+      stopifnot(f$n == 495L)
+      ci <- exp(confint(f)[marker, ])
+      rows[[length(rows) + 1L]] <- data.frame(endpoint, adjustment = scope, Hb_NLR = form,
+        D_term = marker, N = f$n, events = f$nevent, HR = exp(coef(f)[[marker]]),
+        lower = ci[1], upper = ci[2], p = summary(f)$coef[marker, 5])
     }
   }
 }
+write.csv(do.call(rbind, rows), file.path(analysis_output, "cutoff_model_comparison.csv"), row.names = FALSE)
 
-observed_auc <- setNames(roc_36_results$AUC, roc_36_results$marker)
-comparison_pairs <- combn(names(observed_auc), 2, simplify = FALSE)
 
-auc_comparisons <- do.call(rbind, lapply(comparison_pairs, function(pair) {
-  bootstrap_difference <- paired_auc[, pair[1]] - paired_auc[, pair[2]]
-  raw_p <- min(1, 2 * min(
-    mean(bootstrap_difference <= 0, na.rm = TRUE),
-    mean(bootstrap_difference >= 0, na.rm = TRUE)
-  ))
+# Figures
 
-  data.frame(
-    marker_1 = pair[1],
-    marker_2 = pair[2],
-    AUC_difference = observed_auc[pair[1]] - observed_auc[pair[2]],
-    CI_low = quantile(bootstrap_difference, 0.025, na.rm = TRUE),
-    CI_high = quantile(bootstrap_difference, 0.975, na.rm = TRUE),
-    bootstrap_p = raw_p
-  )
-}))
-auc_comparisons$Holm_adjusted_p <- p.adjust(auc_comparisons$bootstrap_p, method = "holm")
-write_result(auc_comparisons, "ROC_36month_AUC_comparisons.csv")
-
-# Stability of the reported baseline D cutoff.
-cutoff_bootstrap <- auc_bootstrap_36$cutoff
-cutoff_stability <- data.frame(
-  reported_cutoff = REPORTED_BASELINE_CUTOFF,
-  bootstrap_median = median(cutoff_bootstrap, na.rm = TRUE),
-  bootstrap_Q1 = quantile(cutoff_bootstrap, 0.25, na.rm = TRUE),
-  bootstrap_Q3 = quantile(cutoff_bootstrap, 0.75, na.rm = TRUE),
-  bootstrap_2.5_percentile = quantile(cutoff_bootstrap, 0.025, na.rm = TRUE),
-  bootstrap_97.5_percentile = quantile(cutoff_bootstrap, 0.975, na.rm = TRUE),
-  bootstrap_SD = sd(cutoff_bootstrap, na.rm = TRUE),
-  percent_within_10_percent = 100 * mean(
-    abs(cutoff_bootstrap - REPORTED_BASELINE_CUTOFF) <= 0.10 * REPORTED_BASELINE_CUTOFF,
-    na.rm = TRUE
-  )
-)
-write_result(cutoff_stability, "baseline_D_cutoff_stability.csv")
-
-# 10. Cutoff-based comparison with hemoglobin and NLR -------------------------
-cutoff_model_results <- list()
-cutoff_model_index <- 0L
-cutoff_survival_results <- list()
-
-cutoff_labels <- c(
-  D_high = "Baseline D > 3.602",
-  Hb_low = "Hemoglobin < 11 g/dL",
-  NLR_high = "Neutrophil-to-lymphocyte ratio >= 3",
-  age10 = "Age per 10 years",
-  stage_high = "Stage IIIC2-IVB",
-  non_sqcc = "Non-squamous histology",
-  dose10 = "Equivalent dose in 2-Gy fractions per 10 Gy",
-  duration7 = "Treatment duration per 7 days"
-)
-
-for (endpoint in ENDPOINTS) {
-  endpoint_lower <- tolower(endpoint)
-  analysis_data <- patients
-  analysis_data$time <- analysis_data[[paste0(endpoint_lower, "_months")]]
-  analysis_data$event <- analysis_data[[paste0(endpoint_lower, "_event")]]
-  analysis_data$D_high <- as.integer(analysis_data$D_base > REPORTED_BASELINE_CUTOFF)
-  analysis_data$Hb_low <- as.integer(analysis_data$baseline_Hb < 11)
-  analysis_data$NLR_high <- as.integer(analysis_data$baseline_NLR >= 3)
-
-  model_terms <- names(cutoff_labels)
-  complete_columns <- c("time", "event", model_terms)
-  analysis_data <- analysis_data[complete.cases(analysis_data[, complete_columns]), ]
-
-  analysis_data$D_group <- factor(
-    ifelse(analysis_data$D_high == 1, "High", "Low"),
-    levels = c("Low", "High")
-  )
-  logrank_test <- survdiff(Surv(time, event) ~ D_group, data = analysis_data)
-  cutoff_survival_results[[endpoint]] <- data.frame(
-    endpoint = endpoint,
-    low_D_N = sum(analysis_data$D_group == "Low"),
-    high_D_N = sum(analysis_data$D_group == "High"),
-    low_D_events = sum(analysis_data$event[analysis_data$D_group == "Low"]),
-    high_D_events = sum(analysis_data$event[analysis_data$D_group == "High"]),
-    log_rank_p = pchisq(logrank_test$chisq, df = 1, lower.tail = FALSE)
-  )
-
-  model_formula <- as.formula(paste("Surv(time, event) ~", paste(model_terms, collapse = " + ")))
-  fitted_model <- coxph(model_formula, data = analysis_data, ties = "efron")
-  model_summary <- summary(fitted_model)
-  confidence_intervals <- exp(confint(fitted_model))
-
-  for (term in model_terms) {
-    cutoff_model_index <- cutoff_model_index + 1L
-    cutoff_model_results[[cutoff_model_index]] <- data.frame(
-      endpoint = endpoint,
-      variable = cutoff_labels[term],
-      adjusted_HR = exp(coef(fitted_model)[term]),
-      CI_low = confidence_intervals[term, 1],
-      CI_high = confidence_intervals[term, 2],
-      Wald_p = model_summary$coefficients[term, "Pr(>|z|)"]
-    )
+calibration <- read.csv(file.path(out, "calibration.csv"))
+models <- c("Hb_NLR", "Hb_NLR_D", "Hb_NLR_D_time_split")
+labels <- c("Clinical + Hb + NLR", "+ CBC D (constant effect)", "+ CBC D (time-varying effect)")
+colors <- c("#124C80", "#A54C0D", "#17735C")
+point <- c(16, 17, 15)
+line <- c(1, 5, 3)
+png(file.path(out, "Figure_S1_calibration.png"), width = 2700, height = 1930, res = 260)
+layout(rbind(1:3, 4:6, rep(7, 3)), heights = c(1, 1, .25))
+par(mar = c(3.05, 3.2, 2.7, .85), mgp = c(2, .48, 0), family = "sans", las = 1)
+pct <- function(x) paste0(round(100 * x), "%")
+for (ep in c("OS", "PFS")) {
+  end <- calibration[calibration$endpoint == ep & calibration$model %in% models, ]
+  limit <- if (ep == "OS") .30 else .60
+  stopifnot(max(end$mean_oob_risk, end$observed_KM_risk) <= limit)
+  ticks <- seq(0, limit, length.out = 4)
+  for (h in c(12, 24, 36)) {
+    plot(NA_real_, xlim = c(-.013 * limit, limit), ylim = c(-.013 * limit, limit),
+         xaxs = "i", yaxs = "i", axes = FALSE, asp = 1, xlab = "", ylab = "")
+    abline(v = ticks, h = ticks, col = "#EBEDF0")
+    abline(a = 0, b = 1, col = "#737A85", lty = 2, lwd = 1.1)
+    axis(1, ticks, pct(ticks), cex.axis = .86, col = "#73808B", tck = -.018)
+    axis(2, ticks, pct(ticks), cex.axis = .86, col = "#73808B", tck = -.018)
+    box(col = "#73808B")
+    title(main = sprintf("%s at %d months", ep, h), line = .95, cex.main = 1.02)
+    mtext("Predicted event risk", side = 1, line = 1.65, cex = .84)
+    mtext("Observed event risk", side = 2, line = 2.05, cex = .84, las = 0)
+    for (j in seq_along(models)) {
+      q <- end[end$months == h & end$model == models[j], ]
+      q <- q[order(q$quintile), ]
+      stopifnot(nrow(q) == 5)
+      lines(q$mean_oob_risk, q$observed_KM_risk, col = colors[j], lty = line[j], lwd = 2.7)
+    }
+    for (j in seq_along(models)) {
+      q <- end[end$months == h & end$model == models[j], ]
+      points(q$mean_oob_risk, q$observed_KM_risk, pch = point[j], col = colors[j], cex = 1.12)
+    }
   }
 }
+par(mar = rep(0, 4))
+plot.new()
+legend("center", legend = c(labels, "Perfect calibration"), col = c(colors, "#737A85"),
+       lty = c(line, 2), lwd = c(2.7, 2.7, 2.7, 1.1), pch = c(point, NA),
+       ncol = 2, bty = "n", x.intersp = .85, y.intersp = 1.25, cex = .9)
+dev.off()
 
-write_result(do.call(rbind, cutoff_model_results), "cutoff_multivariable_models.csv")
-write_result(do.call(rbind, cutoff_survival_results), "baseline_D_cutoff_logrank.csv")
+png(file.path(out, "Figure_1_D_by_week.png"), width = 1440, height = 950, res = 180)
+par(mar = c(4.4, 4.5, 1.2, 1.1))
+plot_weeks <- subset(draws, selection_rule == "primary_latest")
+plot_weeks$timepoint <- factor(plot_weeks$timepoint, c("baseline", "week2", "week3", "week4"),
+                               labels = c("Baseline", "Week 2", "Week 3", "Week 4"))
+boxplot(D_CBC ~ timepoint, data = plot_weeks, col = c("#DCEAF7", "#B2D3EF", "#7DB2DE", "#4D90C3"),
+        border = "#164B72", las = 1, xlab = "CBC sampling window", ylab = "Mahalanobis distance")
+dev.off()
 
-# 11. Session information ------------------------------------------------------
-writeLines(capture.output(sessionInfo()), file.path(OUTPUT_DIR, "sessionInfo.txt"))
+hr <- read.csv(file.path(out, "time_hr.csv"))
+png(file.path(out, "Figure_2_time_specific_HR.png"), width = 1700, height = 800, res = 185)
+par(mfrow = c(1, 2), mar = c(4.2, 4.35, 2.5, 1.2), mgp = c(2.35, .7, 0))
+for (ep in c("OS", "PFS")) {
+  q <- hr[hr$endpoint == ep, ]
+  plot(q$months, q$HR, log = "y", type = "n", ylim = c(.48, 1.82), xaxt = "n",
+       yaxt = "n", xlab = "Months after treatment completion", ylab = "Adjusted HR per SD higher D", main = ep)
+  axis(1, at = q$months)
+  axis(2, at = c(.5, .75, 1, 1.25, 1.5, 1.75), las = 1)
+  abline(h = 1, lty = 2, col = "#818A95")
+  arrows(q$months, q$lower, q$months, q$upper, angle = 90, code = 3, length = .055, col = "#124C80")
+  lines(q$months, q$HR, col = "#124C80")
+  points(q$months, q$HR, pch = 19, col = "#124C80")
+}
+dev.off()
 
-cat("Public reproducibility analysis completed.\n")
-cat("Results:", OUTPUT_DIR, "\n")
+# D alone and the original in-cohort cutoff, for the descriptive supplement.
+roc <- roc_weights(d$os_months, d$os_event, 36)
+ord <- order(d$D_base, decreasing = TRUE)
+r <- rowsum(cbind(roc$case[ord], roc$control[ord]), cumsum(!duplicated(d$D_base[ord])))
+png(file.path(out, "Figure_S2_D_only_ROC.png"), width = 1650, height = 790, res = 175)
+par(mfrow = c(1, 2), mar = c(4.25, 4.1, 2.3, 1.1), mgp = c(2.35, .7, 0))
+plot(c(0, cumsum(r[, 2]) / sum(r[, 2])), c(0, cumsum(r[, 1]) / sum(r[, 1])),
+     type = "s", xlab = "False-positive rate", ylab = "True-positive rate",
+     main = "36-month OS", xlim = c(0, 1), ylim = c(0, 1), col = "#124C80", lwd = 2)
+abline(0, 1, lty = 2, col = "grey55")
+legend("bottomright", sprintf("D alone | AUC %.3f", weighted_roc(d$D_base, roc)$AUC), bty = "n")
+hist(auc_bootstrap_36$cutoff, breaks = 24, col = "#B2D3EF", border = "white",
+     main = "Bootstrap cutoff estimates", xlab = "D cutoff")
+abline(v = 3.60157833984888, lty = 2, lwd = 2, col = "#A54C0D")
+dev.off()
+
+cut <- read.csv(file.path(out, "cutoff_model_comparison.csv"))
+cut <- subset(cut, adjustment == "pretreatment" & Hb_NLR == "continuous" & D_term == "high_D")
+d$D_group <- factor(d$high_D, levels = c(0, 1), labels = c("D at or below 3.602", "D above 3.602"))
+png(file.path(out, "Figure_S3_exploratory_cutoff.png"), width = 1750, height = 1360, res = 190)
+layout(rbind(1:2, c(3, 3)), heights = c(1, .73))
+par(mar = c(4.2, 4.05, 2.35, 1), mgp = c(2.15, .7, 0))
+for (ep in c("OS", "PFS")) {
+  time <- d[[paste0(tolower(ep), "_months")]]
+  event <- d[[paste0(tolower(ep), "_event")]]
+  km <- survfit(Surv(time, event) ~ D_group, d)
+  plot(km, xlim = c(0, 60), ylim = c(.38, 1), mark.time = FALSE,
+       col = c("#124C80", "#A54C0D"), lwd = 2.2, lty = 1:2,
+       xlab = "Months after treatment completion", ylab = "Survival probability", main = ep)
+  legend("bottomleft", levels(d$D_group), col = c("#124C80", "#A54C0D"), lty = 1:2, lwd = 2, bty = "n")
+}
+par(mar = c(4.3, 5.5, 2.8, 2))
+plot(cut$HR, c(2, 1), xlim = c(.7, 3.35), ylim = c(.52, 2.48), log = "x", yaxt = "n",
+     xlab = "Adjusted HR (95% CI)", ylab = "", pch = 19, col = "#124C80",
+     main = "D above vs at or below 3.602")
+axis(2, at = c(2, 1), labels = cut$endpoint, las = 1)
+abline(v = 1, lty = 2, col = "grey55")
+arrows(cut$lower, c(2, 1), cut$upper, c(2, 1), angle = 90, code = 3, length = .055, col = "#124C80")
+text(cut$HR, c(2, 1) + .19, sprintf("%.2f (%.2f–%.2f)", cut$HR, cut$lower, cut$upper), cex = .9)
+dev.off()
+
+
+writeLines(capture.output(sessionInfo()), file.path(analysis_output, "sessionInfo.txt"))
+message("Results: ", analysis_output)

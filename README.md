@@ -1,53 +1,40 @@
-# Public reproducibility analysis
+# Revised CBC D public analysis
 
-This package reproduces the principal statistical analyses reported in the
-manuscript on complete blood count Mahalanobis distance and survival after
-definitive concurrent chemoradiotherapy.
+Keep `public_analysis.R` and all CSV files together. From that folder, run:
 
-## Folder structure
-
-Place the files as follows:
-
-```text
-public_analysis.R
-README.md
-data/
-  analysis_dataset.csv
-  selected_CBC_long.csv
-  reference_mean.csv
-  reference_covariance.csv
-  data_dictionary_eng.xlsx
+```sh
+Rscript public_analysis.R
 ```
 
-## Running the analysis
+R and the `survival` package are required. Outputs are written to
+`results/paper_analysis/`. The script uses 1,000 successful bootstrap draws.
 
-Open `public_analysis.R` in RStudio and run the complete file, or run:
+The four original public CSVs and `data_dictionary_eng.xlsx` match the
+previous GitHub release. The two `NHANES_reference_group_*.csv` files
+contain aggregate reference statistics, including group sizes, mean
+vectors, standard deviations and covariance matrices. They contain
+no participant-level NHANES records.
 
-```r
-source("public_analysis.R")
-```
+## What the script reproduces
 
-The script requires R and the `survival` package. It creates plain CSV outputs
-under `results/public_analysis/`. It does not create figures, HTML files, PDFs,
-or RDS model objects.
+| Manuscript location | Analysis |
+| --- | --- |
+| Table 2 and Figure 2 | Adjusted Cox HRs, Schoenfeld residual tests and time-specific HRs |
+| Tables 3–4 and Figure S1 | Bootstrap AUC and Brier scores and out-of-bag calibration |
+| Tables S1–S2 | CBC reference summaries and week-specific D associations |
+| Tables S4–S8 | Comparison with individual CBC variables, D-only AUC, exploratory cutoff, same-draw minimum-Hb and alternative-reference/component sensitivities |
+| Figure S2 | Baseline-D ROC and cutoff distribution |
+| Figure S3 | Cutoff-based Kaplan–Meier curves and adjusted HRs |
+| Table S10 | Additional EQD2 and duration adjustment in the time-varying model |
 
-## Analyses reproduced
+The clinical sensitivity using delivered EQD2 and duration in Table 5
+is also reproduced. Table 1 recurrence patterns, exact initiation-based
+endpoints, temporal validation (Table S3), era and treatment field
+(Table S9), and the slope-adjusted landmark analysis (Table S10) require
+additional institutional data. The original Figure S2 comparison among
+weekly ROC curves is outside this script.
 
-- Mahalanobis distance calculated from Hb, MCV, RDW, ANC, ALC, AMC, PLT, and MPV
-- Reverse Kaplan-Meier median follow-up
-- Paired changes from baseline to treatment weeks 2-4
-- Continuous adjusted Cox and proportional-hazards analyses
-- Baseline time-varying effects using `D x log(t/12)`
-- Added value of week-specific D beyond baseline D
-- Time-dependent cumulative/dynamic OS ROC analyses at 12-60 months
-- Paired bootstrap AUC comparisons and baseline cutoff stability
-- Kaplan-Meier log-rank and adjusted cutoff-based models
-- Minimum-Hb pretreatment CBC sensitivity analysis
-
-All survival times are measured from treatment completion. Bootstrap analyses
-use 1,000 resamples and fixed random seeds to reproduce the reported results.
-
-The legacy variables named `baseline_NLR_gt5` and `minHb_NLR_gt5` in
-`analysis_dataset.csv` represent an NLR cutoff of 5. They are not used by the
-public script. The reported comparison at NLR >= 3 is recalculated directly
-from the continuous baseline NLR.
+In the NHANES files, use `reference` and `age_band` to identify a
+reference group. `feature` identifies the CBC variable and covariance
+row. The remaining covariance columns identify the corresponding
+CBC variable on the other matrix axis.
