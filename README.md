@@ -26,6 +26,10 @@ no participant-level NHANES records.
 | Figure S2 | Baseline-D ROC and cutoff distribution |
 | Figure S3 | Cutoff-based Kaplan–Meier curves and adjusted HRs |
 | Table S10 | Additional EQD2 and duration adjustment in the time-varying model |
+| Table S11 | Time-varying OS HRs using eight-component D and six-component D after omitting MPV and RDW |
+
+Table S11 is written to `time_hr_OS_MPV_RDW_sensitivity.csv`. Both models
+use the same patients and covariates, with HRs per cohort SD of each D definition.
 
 The clinical sensitivity using delivered EQD2 and duration in Table 5
 is also reproduced. Table 1 recurrence patterns, exact initiation-based

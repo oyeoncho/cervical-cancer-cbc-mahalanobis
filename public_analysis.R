@@ -131,6 +131,20 @@ effect <- function(f, term) {
   setNames(unname(c(exp(z[1]), exp(z[1] - 1.96*z[3]), exp(z[1] + 1.96*z[3]), z[5])), c("HR", "lower", "upper", "p"))
 }
 
+# Compare the Figure 2 OS model on the same cohort after dropping MPV and RDW.
+os <- transform(d, time = os_months, event = os_event)
+D_without_MPV_RDW <- distance(setdiff(features, c("MPV", "RDW")))
+stopifnot(all(complete.cases(os[c("time", "event", conventional, "D_z")])),
+          all(is.finite(D_without_MPV_RDW)), sd(D_without_MPV_RDW) > 0)
+os_without_MPV_RDW <- transform(os, D_z = as.numeric(scale(D_without_MPV_RDW)))
+os_component_HRs <- rbind(
+  data.frame(analysis = "eight_CBC", D_SD = sd(D), time_specific_D(os, conventional, "OS")),
+  data.frame(analysis = "exclude_MPV_RDW", D_SD = sd(D_without_MPV_RDW),
+             time_specific_D(os_without_MPV_RDW, conventional, "OS"))
+)
+save_table(data.frame(os_component_HRs, N = nrow(os), events = sum(os$event)),
+           "time_hr_OS_MPV_RDW_sensitivity")
+
 horizons <- c(12, 24, 36)
 B <- as.integer(Sys.getenv("CBC_REVIEW_BOOTSTRAPS", "1000"))
 set.seed(20261208)
