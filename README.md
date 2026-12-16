@@ -26,17 +26,35 @@ no participant-level NHANES records.
 | Figure S2 | Baseline-D ROC and cutoff distribution |
 | Figure S3 | Cutoff-based Kaplan–Meier curves and adjusted HRs |
 | Table S10 | Additional EQD2 and duration adjustment in the time-varying model |
+| Table S13 | Time-varying OS using age-specific NHANES reference distributions |
 | Table S11 | Time-varying OS HRs using eight-component D and six-component D after omitting MPV and RDW |
 
 Table S11 is written to `time_hr_OS_MPV_RDW_sensitivity.csv`. Both models
 use the same patients and covariates, with HRs per cohort SD of each D definition.
 
-The clinical sensitivity using delivered EQD2 and duration in Table 5
-is also reproduced. Table 1 recurrence patterns, exact initiation-based
-endpoints, temporal validation (Table S3), era and treatment field
-(Table S9), and the slope-adjusted landmark analysis (Table S10) require
-additional institutional data. The original Figure S2 comparison among
-weekly ROC curves is outside this script.
+Table S13 is written to `time_hr_OS_age_specific_reference.csv`. Each patient
+is scored against the corresponding age-band reference and the Cox model
+uses the full cohort and the Figure 2 adjustment set.
+
+Table 1 recurrence patterns, the exact initiation and cohort restrictions
+in Tables 5 and S12, treatment era and radiotherapy field adjustment
+(Table S9), the cutoff validation in Table S3, and the lymphocyte-slope
+landmark analysis (Table S10) depend on institutional records. Delivered
+EQD2 and duration sensitivity is reproducible from the public data.
+
+## Optional temporal prediction validation
+
+With authorized access to the institutional linkage, set
+`CBC_TEMPORAL_ERA_FILE` to a CSV with one `study_id` and `era`
+(`2001-2012` or `2013-2024`) per public analysis patient. Retain the
+institutional linkage row order to reproduce the seeded bootstrap draws.
+The script fits models in the earlier era, holds them fixed, and scores
+and resamples the later era. Outputs are `temporal_validation.csv`
+and `temporal_validation_delta.csv`, covering the prediction comparisons
+in Table S3. The patient-level mapping is held by the institution.
+
+Figure S2 output covers the baseline ROC and cutoff distribution. The
+weekly ROC comparisons in the supplementary figure are outside this script.
 
 In the NHANES files, use `reference` and `age_band` to identify a
 reference group. `feature` identifies the CBC variable and covariance

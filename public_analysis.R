@@ -335,6 +335,12 @@ if (all(available)) {
       use <- age_bands == band
       ref_D[use] <- distance_from_group(cbc[use, , drop = FALSE], ref, band)
     }
+    if (ref == "age_matched_healthy") {
+      os <- transform(d, D_z = as.numeric(scale(ref_D)), time = os_months, event = os_event)
+      save_table(data.frame(reference = ref, N = nrow(os), events = sum(os$event),
+                            D_SD = sd(ref_D), time_specific_D(os, conventional, "OS")),
+                 "time_hr_OS_age_specific_reference")
+    }
     for (endpoint in c("OS", "PFS")) {
       a <- transform(d, D_z = as.numeric(scale(ref_D)),
                      time = d[[paste0(tolower(endpoint), "_months")]],
@@ -351,6 +357,49 @@ if (all(available)) {
   message("Alternative NHANES references skipped because their two aggregate CSVs are absent.")
 }
 
+
+# Optional temporal validation with an institution-held study ID and era mapping.
+temporal_input <- Sys.getenv("CBC_TEMPORAL_ERA_FILE")
+if (nzchar(temporal_input)) {
+  era <- read.csv(temporal_input)
+  stopifnot(all(c("study_id", "era") %in% names(era)), !anyDuplicated(era$study_id),
+            nrow(era) == nrow(d), setequal(era$study_id, d$study_id),
+            all(era$era %in% c("2001-2012", "2013-2024")))
+  a <- d[match(era$study_id, d$study_id), ]
+  early <- era$era == "2001-2012"
+  stopifnot(sum(early) == 198L, sum(!early) == 297L)
+  model_names <- c("Hb_NLR", "Hb_NLR_D", "Hb_NLR_D_time_split")
+  temporal <- deltas <- list()
+  set.seed(20261208)
+  for (endpoint in c("OS", "PFS")) {
+    prefix <- tolower(endpoint)
+    a$time <- a[[paste0(prefix, "_months")]]
+    a$event <- a[[paste0(prefix, "_event")]]
+    train <- a[early, ]
+    test <- a[!early, ]
+    predictions <- lapply(specs[model_names], function(terms) predict_risk(fit(train, terms), test, horizons))
+    for (j in seq_along(horizons)) {
+      h <- horizons[j]
+      w <- weights(test, h)
+      observed <- sapply(predictions, function(p) score(p[, j], w))
+      temporal[[length(temporal) + 1L]] <- data.frame(endpoint, model = colnames(observed), months = h,
+        validation_cases = sum(w$case > 0), validation_controls = sum(w$control > 0),
+        AUC = unname(observed["AUC", ]), Brier = unname(observed["Brier", ]))
+      paired <- replicate(1000, {
+        idx <- sample.int(nrow(test), replace = TRUE)
+        w_boot <- weights(test[idx, ], h)
+        score(predictions$Hb_NLR_D_time_split[idx, j], w_boot) - score(predictions$Hb_NLR[idx, j], w_boot)
+      })
+      limits <- apply(paired, 1, quantile, c(.025, .975))
+      delta <- observed[, "Hb_NLR_D_time_split"] - observed[, "Hb_NLR"]
+      deltas[[length(deltas) + 1L]] <- data.frame(endpoint, months = h, delta_AUC = delta[["AUC"]],
+        lower = limits[1, "AUC"], upper = limits[2, "AUC"], delta_Brier = delta[["Brier"]],
+        Brier_lower = limits[1, "Brier"], Brier_upper = limits[2, "Brier"])
+    }
+  }
+  save_table(do.call(rbind, temporal), "temporal_validation")
+  save_table(do.call(rbind, deltas), "temporal_validation_delta")
+}
 
 # Descriptive analyses
 
