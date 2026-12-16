@@ -358,18 +358,23 @@ if (all(available)) {
 }
 
 
-# Optional temporal validation with an institution-held study ID and era mapping.
-temporal_input <- Sys.getenv("CBC_TEMPORAL_ERA_FILE")
-if (nzchar(temporal_input)) {
-  era <- read.csv(temporal_input)
-  stopifnot(all(c("study_id", "era") %in% names(era)), !anyDuplicated(era$study_id),
-            nrow(era) == nrow(d), setequal(era$study_id, d$study_id),
-            all(era$era %in% c("2001-2012", "2013-2024")))
-  a <- d[match(era$study_id, d$study_id), ]
-  early <- era$era == "2001-2012"
+# Temporal validation using the two published treatment eras.
+if ("treatment_era" %in% names(d)) {
+  cutoff_at <- function(marker, w) {
+    idx <- order(marker, decreasing = TRUE)
+    g <- rowsum(cbind(w$case[idx], w$control[idx]), cumsum(!duplicated(marker[idx])))
+    youden <- cumsum(g[, 1]) / sum(g[, 1]) - cumsum(g[, 2]) / sum(g[, 2])
+    candidates <- seq_len(nrow(g) - 1L)
+    best <- candidates[which.max(youden[candidates])]
+    values <- unique(marker[idx])
+    mean(values[c(best, best + 1L)])
+  }
+  a <- d
+  stopifnot(all(a$treatment_era %in% c("2001-2012", "2013-2024")))
+  early <- a$treatment_era == "2001-2012"
   stopifnot(sum(early) == 198L, sum(!early) == 297L)
   model_names <- c("Hb_NLR", "Hb_NLR_D", "Hb_NLR_D_time_split")
-  temporal <- deltas <- list()
+  temporal <- deltas <- cutoff_models <- list()
   set.seed(20261208)
   for (endpoint in c("OS", "PFS")) {
     prefix <- tolower(endpoint)
@@ -377,6 +382,20 @@ if (nzchar(temporal_input)) {
     a$event <- a[[paste0(prefix, "_event")]]
     train <- a[early, ]
     test <- a[!early, ]
+    if (endpoint == "OS") {
+      cutoffs <- do.call(rbind, lapply(c(12, 36, 60), function(h) {
+        w <- weights(train, h)
+        data.frame(derivation_months = h, cases = sum(w$case > 0), controls = sum(w$control > 0),
+                   cutoff = cutoff_at(train$D_base, w))
+      }))
+      cutoff <- cutoffs$cutoff[cutoffs$derivation_months == 36]
+    }
+    test$D_high <- as.integer(test$D_base > cutoff)
+    cutoff_fit <- fit(test, c(conventional, "D_high"))
+    ci <- exp(confint(cutoff_fit)["D_high", ])
+    cutoff_models[[endpoint]] <- data.frame(endpoint, N = cutoff_fit$n, events = cutoff_fit$nevent,
+      HR = exp(coef(cutoff_fit)[["D_high"]]), lower = ci[1], upper = ci[2],
+      p = summary(cutoff_fit)$coef["D_high", 5])
     predictions <- lapply(specs[model_names], function(terms) predict_risk(fit(train, terms), test, horizons))
     for (j in seq_along(horizons)) {
       h <- horizons[j]
@@ -399,6 +418,10 @@ if (nzchar(temporal_input)) {
   }
   save_table(do.call(rbind, temporal), "temporal_validation")
   save_table(do.call(rbind, deltas), "temporal_validation_delta")
+  save_table(cutoffs, "temporal_candidate_cutoffs")
+  save_table(do.call(rbind, cutoff_models), "temporal_cutoff_validation")
+} else {
+  message("Temporal validation skipped because treatment_era is absent.")
 }
 
 # Descriptive analyses
